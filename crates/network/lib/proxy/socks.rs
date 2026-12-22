@@ -226,6 +226,35 @@ impl ResolvedOutboundProxy {
         }
     }
 
+    /// Connects to `hostname:port` through an HTTP CONNECT proxy without host DNS lookup.
+    #[cfg(feature = "engine")]
+    pub(crate) async fn connect_hostname(
+        &self,
+        hostname: &str,
+        port: u16,
+    ) -> io::Result<TcpStream> {
+        match self {
+            Self::HttpConnect {
+                address,
+                credentials,
+                user_agent,
+            } => {
+                HttpConnectProtocol::connect_hostname(
+                    *address,
+                    hostname,
+                    port,
+                    credentials.as_ref(),
+                    user_agent.as_deref(),
+                )
+                .await
+            }
+            Self::Socks4 { .. } | Self::Socks5 { .. } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "proxy-resolved hostname CONNECT is only supported for HTTP CONNECT proxies",
+            )),
+        }
+    }
+
     /// Opens a SOCKS5 UDP association for relaying datagrams.
     #[cfg(feature = "engine")]
     pub(crate) async fn associate_udp(

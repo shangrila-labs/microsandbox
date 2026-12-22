@@ -2822,6 +2822,10 @@ fn host_pattern_allowed(
         || identity
             .shared
             .any_resolved_hostname(identity.guest_ip, |hostname| pattern.matches(hostname))
+        || identity
+            .shared
+            .proxy_resolved_hostname(identity.guest_ip)
+            .is_some_and(|hostname| pattern.matches(&hostname))
 }
 
 fn host_alias_matches(pattern: &HostPattern, sni: &str, identity: &SecretHostIdentity<'_>) -> bool {
@@ -7758,5 +7762,52 @@ mod tests {
             handler.substitute(b"\r\n\r\n").unwrap_err(),
             SecretViolationAction::Block
         );
+    }
+
+    #[test]
+    fn tls_intercepted_secret_matches_synthetic_ip_without_resolved_hostnames() {
+        let shared = SharedState::new(16);
+        let config_pr = crate::engine::dns::proxy_resolved::ProxyResolvedConfig::new(
+            "198.18.0.0/15".parse().unwrap(),
+            "",
+        )
+        .unwrap();
+        let state = std::sync::Arc::new(
+            crate::engine::dns::proxy_resolved::ProxyResolvedState::active(
+                config_pr,
+                Some(Ipv4Addr::new(10, 0, 0, 1)),
+                Some(Ipv4Addr::new(10, 0, 0, 2)),
+                Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+                true,
+            ),
+        );
+        let synth_ip = state.allocate("albert.api.etalab.gouv.fr").unwrap();
+        shared.set_proxy_resolved(state);
+
+        assert!(!shared.any_resolved_hostname(IpAddr::V4(synth_ip), |_| true));
+        let secret = make_secret(
+            "$MSB_ALBERT_KEY",
+            "real-albert-token",
+            "albert.api.etalab.gouv.fr",
+        );
+        let config = make_config(vec![secret]);
+        let req = b"GET /v1/models HTTP/1.1\r\nHost: albert.api.etalab.gouv.fr\r\nAuthorization: Bearer $MSB_ALBERT_KEY\r\n\r\n";
+
+        let mut ok_handler = SecretsHandler::new_tls_intercepted(
+            &config,
+            "albert.api.etalab.gouv.fr",
+            IpAddr::V4(synth_ip),
+            &shared,
+        );
+        let out = ok_handler.substitute(req).unwrap();
+        assert!(String::from_utf8_lossy(out.as_ref()).contains("Bearer real-albert-token"));
+
+        let mut wrong_ip = SecretsHandler::new_tls_intercepted(
+            &config,
+            "albert.api.etalab.gouv.fr",
+            IpAddr::V4(Ipv4Addr::new(198, 18, 99, 99)),
+            &shared,
+        );
+        assert!(wrong_ip.substitute(req).is_err());
     }
 }

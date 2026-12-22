@@ -227,6 +227,24 @@ impl ResolvedOutboundProxy {
             None
         }
     }
+
+    #[cfg(feature = "engine")]
+    pub(crate) fn select_for_destination_with_shared(
+        configured: &Option<Arc<Self>>,
+        guest_dst: SocketAddr,
+        host_dst: SocketAddr,
+        shared: &crate::netstack::shared::SharedState,
+    ) -> Option<Arc<Self>> {
+        if guest_dst != host_dst {
+            return None;
+        }
+        if shared.is_proxy_resolved_bypass_ip(guest_dst.ip())
+            && !shared.is_proxy_resolved_synthetic_ip(guest_dst.ip())
+        {
+            return None;
+        }
+        configured.clone()
+    }
 }
 
 //--------------------------------------------------------------------------------------------------

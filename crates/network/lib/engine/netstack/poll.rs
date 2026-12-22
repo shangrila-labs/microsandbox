@@ -273,6 +273,44 @@ pub fn smoltcp_poll_loop(
     // Gateway IPs must be on SharedState before any egress evaluation runs,
     // so `DestinationGroup::Host` rules can resolve to the right address.
     shared.set_gateway_ips(config.gateway.ipv4, config.gateway.ipv6);
+    match crate::engine::dns::proxy_resolved::ProxyResolvedConfig::from_env() {
+        Ok(Some(proxy_resolved_config)) => {
+            let (proxy_ip, is_http_connect) = match outbound_proxy.as_deref() {
+                Some(crate::proxy::ResolvedOutboundProxy::HttpConnect { address, .. }) => {
+                    (Some(address.ip()), true)
+                }
+                _ => (None, false),
+            };
+            let state = Arc::new(
+                crate::engine::dns::proxy_resolved::ProxyResolvedState::active(
+                    proxy_resolved_config,
+                    config.gateway.ipv4,
+                    config.guest_ipv4,
+                    proxy_ip,
+                    is_http_connect,
+                ),
+            );
+            if let Some(reason) = state.misconfiguration() {
+                tracing::error!(
+                    reason,
+                    "MSB_PROXY_RESOLVED_DNS is enabled but invalid; failing closed"
+                );
+            } else {
+                tracing::info!("proxy-resolved synthetic-IP DNS prototype enabled");
+            }
+            shared.set_proxy_resolved(state);
+        }
+        Ok(None) => {}
+        Err(reason) => {
+            tracing::error!(
+                reason,
+                "invalid MSB_PROXY_RESOLVED_DNS configuration; failing closed"
+            );
+            shared.set_proxy_resolved(Arc::new(
+                crate::engine::dns::proxy_resolved::ProxyResolvedState::Misconfigured(reason),
+            ));
+        }
+    }
     let network_policy = Arc::new(network_policy);
     let platform_policy = platform_policy.map(Arc::new);
 
@@ -537,10 +575,11 @@ pub fn smoltcp_poll_loop(
 
         for (handle, dst) in conn_tracker.poll_connects(&mut sockets) {
             let target = resolve_tcp_host_target(dst, config.gateway);
-            let proxy = ResolvedOutboundProxy::select_for_destination(
+            let proxy = ResolvedOutboundProxy::select_for_destination_with_shared(
                 &outbound_proxy,
                 dst,
                 target.primary(),
+                &shared,
             );
             let pending = PendingConnect::start(target, proxy, shared.clone(), &tokio_handle);
             conn_tracker.track_connect(handle, pending);
@@ -598,11 +637,13 @@ pub fn smoltcp_poll_loop(
             {
                 // TLS-intercepted port — spawn TLS MITM proxy.
                 let connect_target = resolve_tcp_host_target(conn.dst, config.gateway);
-                let connection_outbound_proxy = ResolvedOutboundProxy::select_for_destination(
-                    &outbound_proxy,
-                    conn.dst,
-                    connect_target.primary(),
-                );
+                let connection_outbound_proxy =
+                    ResolvedOutboundProxy::select_for_destination_with_shared(
+                        &outbound_proxy,
+                        conn.dst,
+                        connect_target.primary(),
+                        &shared,
+                    );
                 let proxy = TlsProxy::new(
                     conn.upstream,
                     conn.dst,
@@ -672,11 +713,13 @@ pub fn smoltcp_poll_loop(
             }
             // Plain TCP proxy.
             let connect_target = resolve_tcp_host_target(conn.dst, config.gateway);
-            let connection_outbound_proxy = ResolvedOutboundProxy::select_for_destination(
-                &outbound_proxy,
-                conn.dst,
-                connect_target.primary(),
-            );
+            let connection_outbound_proxy =
+                ResolvedOutboundProxy::select_for_destination_with_shared(
+                    &outbound_proxy,
+                    conn.dst,
+                    connect_target.primary(),
+                    &shared,
+                );
             let proxy = TcpProxy::new(
                 conn.upstream,
                 conn.dst,

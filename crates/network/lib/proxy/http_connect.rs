@@ -177,6 +177,31 @@ impl HttpConnectProtocol {
         .await
     }
 
+    /// Opens a TCP tunnel through the configured HTTP proxy using a hostname authority.
+    pub(super) async fn connect_hostname(
+        address: SocketAddr,
+        hostname: &str,
+        port: u16,
+        credentials: Option<&ResolvedHttpConnectCredentials>,
+        user_agent: Option<&str>,
+    ) -> io::Result<TcpStream> {
+        if !crate::engine::dns::proxy_resolved::is_valid_connect_hostname(hostname) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid CONNECT hostname {hostname:?}"),
+            ));
+        }
+        let authority = format!("{hostname}:{port}");
+        Self::connect_authority_with_timeout(
+            address,
+            &authority,
+            credentials,
+            user_agent,
+            CONNECT_RESPONSE_TIMEOUT,
+        )
+        .await
+    }
+
     async fn connect_with_timeout(
         address: SocketAddr,
         destination: SocketAddr,
@@ -184,9 +209,26 @@ impl HttpConnectProtocol {
         user_agent: Option<&str>,
         response_timeout: Duration,
     ) -> io::Result<TcpStream> {
-        let mut stream = TcpStream::connect(address).await?;
         let authority = destination.to_string();
-        let request = Self::build_connect_request(&authority, credentials, user_agent);
+        Self::connect_authority_with_timeout(
+            address,
+            &authority,
+            credentials,
+            user_agent,
+            response_timeout,
+        )
+        .await
+    }
+
+    async fn connect_authority_with_timeout(
+        address: SocketAddr,
+        authority: &str,
+        credentials: Option<&ResolvedHttpConnectCredentials>,
+        user_agent: Option<&str>,
+        response_timeout: Duration,
+    ) -> io::Result<TcpStream> {
+        let mut stream = TcpStream::connect(address).await?;
+        let request = Self::build_connect_request(authority, credentials, user_agent);
 
         stream.write_all(request.as_bytes()).await?;
         stream.flush().await?;
