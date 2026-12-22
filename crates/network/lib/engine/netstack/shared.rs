@@ -106,6 +106,9 @@ pub struct SharedState {
     /// HTTP denial settings installed before the network starts.
     http: OnceLock<HttpConfig>,
 
+    /// Optional proxy-resolved synthetic-IP DNS state (local prototype for `#1773`).
+    proxy_resolved: OnceLock<Arc<crate::engine::dns::proxy_resolved::ProxyResolvedState>>,
+
     /// Whether guest-facing TCP relay sockets enable Nagle batching.
     pub(crate) tcp_nagle: bool,
 }
@@ -368,6 +371,46 @@ impl SharedState {
         result
     }
 
+    /// Install optional proxy-resolved synthetic-IP DNS state (first call wins).
+    pub(crate) fn set_proxy_resolved(
+        &self,
+        state: Arc<crate::engine::dns::proxy_resolved::ProxyResolvedState>,
+    ) {
+        let _ = self.proxy_resolved.set(state);
+    }
+
+    /// Return the installed proxy-resolved synthetic-IP DNS state, if enabled.
+    pub(crate) fn proxy_resolved(
+        &self,
+    ) -> Option<&crate::engine::dns::proxy_resolved::ProxyResolvedState> {
+        self.proxy_resolved.get().map(Arc::as_ref)
+    }
+
+    /// Look up the synthetic-IP hostname binding without touching `resolved_hostnames`.
+    pub(crate) fn proxy_resolved_hostname(&self, addr: IpAddr) -> Option<String> {
+        self.proxy_resolved()?.lookup_host(addr)
+    }
+
+    /// Returns `true` when `addr` lies inside the synthetic proxy-resolved range.
+    pub(crate) fn is_proxy_resolved_synthetic_ip(&self, addr: IpAddr) -> bool {
+        self.proxy_resolved()
+            .is_some_and(|state| state.contains_ip(addr))
+    }
+
+    /// Returns `true` when `addr` came from host DNS for a bypassed domain.
+    pub(crate) fn is_proxy_resolved_bypass_ip(&self, addr: IpAddr) -> bool {
+        self.proxy_resolved()
+            .is_some_and(|state| state.is_bypass_ip(addr))
+    }
+
+    /// Translate a destination socket address through the synthetic proxy-resolved map.
+    pub(crate) fn resolve_proxy_target(
+        &self,
+        dst: std::net::SocketAddr,
+    ) -> Option<crate::engine::dns::proxy_resolved::ProxyTargetResolution> {
+        self.proxy_resolved()?.resolve_target(dst)
+    }
+
     /// Best-effort expiry maintenance for resolved hostnames.
     ///
     /// This runs outside the hot egress read path. If the index is currently
@@ -486,6 +529,7 @@ impl SharedStateBuilder {
             nat64_prefixes: OnceLock::new(),
             metrics: NetworkMetrics::default(),
             http: OnceLock::new(),
+            proxy_resolved: OnceLock::new(),
             tcp_nagle: self.tcp_nagle,
         }
     }

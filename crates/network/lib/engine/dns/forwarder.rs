@@ -218,6 +218,10 @@ impl DnsForwarder {
         if self
             .shared
             .any_resolved_hostname(addr, |candidate| candidate == hostname)
+            || self
+                .shared
+                .proxy_resolved_hostname(addr)
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(hostname))
         {
             return true;
         }
@@ -431,6 +435,36 @@ impl DnsForwarder {
             return Some(response);
         }
 
+        // Local prototype (`#1773`): synthesize monotonic IPv4s for non-bypassed
+        // lookups when MSB_PROXY_RESOLVED_DNS is enabled, never leaking to host DNS.
+        let mut bypassed_proxy_resolved = false;
+        if let Some(proxy_resolved) = self.shared.proxy_resolved() {
+            if let Some(reason) = proxy_resolved.misconfiguration() {
+                tracing::error!(domain = %domain, reason, "proxy-resolved DNS misconfigured; returning SERVFAIL");
+                return build_status_response(&query_msg, ResponseCode::ServFail);
+            }
+            if proxy_resolved.is_bypassed(&domain) {
+                bypassed_proxy_resolved = true;
+            } else {
+                return match query_type {
+                    RecordType::A => match proxy_resolved.allocate(&domain) {
+                        Ok(ip) => synthesize_proxy_resolved_a_response(&query_msg, ip),
+                        Err(err) => {
+                            tracing::warn!(domain = %domain, error = %err, "proxy-resolved synthetic allocation failed");
+                            build_status_response(&query_msg, ResponseCode::ServFail)
+                        }
+                    },
+                    RecordType::AAAA
+                    | RecordType::MX
+                    | RecordType::TXT
+                    | RecordType::SRV
+                    | RecordType::HTTPS
+                    | RecordType::SVCB => build_status_response(&query_msg, ResponseCode::NoError),
+                    _ => build_status_response(&query_msg, ResponseCode::NXDomain),
+                };
+            }
+        }
+
         // Local-network names describe the host's network: names in the
         // multicast zones can reach multicast DNS, and reverse names of
         // private addresses map internal hosts. Rebind protection only
@@ -498,6 +532,13 @@ impl DnsForwarder {
         // to one of them.
         if let Some(family) = family_for_query_type(query_type) {
             if let Some((addrs, ttl)) = extract_addrs_and_ttl(&response_msg, family, &domain) {
+                if bypassed_proxy_resolved
+                    && let Some(proxy_resolved) = self.shared.proxy_resolved()
+                    && !proxy_resolved.record_bypass_ips(&addrs)
+                {
+                    tracing::warn!(domain = %domain, "bypassed host-DNS answer overlapped synthetic range; returning SERVFAIL");
+                    return build_status_response(&query_msg, ResponseCode::ServFail);
+                }
                 if !self
                     .shared
                     .cache_resolved_hostname(&domain, family, addrs, ttl)
@@ -1260,6 +1301,28 @@ fn synthesize_host_alias_response(
     response.metadata.authoritative = true;
     response.add_query(question.clone());
     response.add_answer(Record::from_rdata(name, HOST_ALIAS_TTL_SECS, rdata));
+
+    response.to_bytes().ok().map(Bytes::from)
+}
+
+fn synthesize_proxy_resolved_a_response(
+    query: &Message,
+    ipv4: std::net::Ipv4Addr,
+) -> Option<Bytes> {
+    let question = query.queries.first()?;
+    let name = question.name().clone();
+
+    let mut response = Message::response(query.metadata.id, query.metadata.op_code);
+    response.metadata.recursion_desired = query.metadata.recursion_desired;
+    response.metadata.response_code = ResponseCode::NoError;
+    response.metadata.recursion_available = true;
+    response.metadata.authoritative = true;
+    response.add_query(question.clone());
+    response.add_answer(Record::from_rdata(
+        name,
+        super::proxy_resolved::SYNTHETIC_DNS_TTL_SECS,
+        RData::A(A::from(ipv4)),
+    ));
 
     response.to_bytes().ok().map(Bytes::from)
 }
@@ -2977,5 +3040,93 @@ mod tests {
             decide_dns_action(&policy, "good.com", Transport::Udp),
             Action::Allow
         );
+    }
+
+    #[tokio::test]
+    async fn proxy_resolved_synthesizes_a_empty_non_a_and_preserves_host_alias() {
+        let forwarder = forwarder_over(&[]).await;
+        let config = super::super::proxy_resolved::ProxyResolvedConfig::new(
+            "198.18.0.0/15".parse().unwrap(),
+            "",
+        )
+        .unwrap();
+        let state = Arc::new(super::super::proxy_resolved::ProxyResolvedState::active(
+            config,
+            Some("10.0.0.1".parse().unwrap()),
+            Some("10.0.0.2".parse().unwrap()),
+            Some("127.0.0.1".parse().unwrap()),
+            true,
+        ));
+        forwarder.shared.set_proxy_resolved(state);
+        let gateway: IpAddr = "10.0.0.1".parse().unwrap();
+
+        let a_raw = make_query("albert.api.etalab.gouv.fr.", RecordType::A)
+            .to_bytes()
+            .unwrap();
+        let a_msg = Message::from_bytes(
+            &forwarder
+                .forward(&a_raw, Some(gateway), Transport::Udp, None)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(a_msg.metadata.response_code, ResponseCode::NoError);
+        let synth_ip = a_msg
+            .answers
+            .iter()
+            .find_map(|r| match &r.data {
+                RData::A(a) => Some(Ipv4Addr::from(*a)),
+                _ => None,
+            })
+            .expect("expected synthetic A record");
+        assert_eq!(synth_ip, Ipv4Addr::new(198, 18, 0, 1));
+        assert!(
+            !forwarder
+                .shared
+                .any_resolved_hostname(synth_ip.into(), |_| true),
+            "synthetic IP must not pollute resolved_hostnames"
+        );
+
+        for qtype in [
+            RecordType::AAAA,
+            RecordType::MX,
+            RecordType::TXT,
+            RecordType::SRV,
+            RecordType::HTTPS,
+            RecordType::SVCB,
+        ] {
+            let raw = make_query("albert.api.etalab.gouv.fr.", qtype)
+                .to_bytes()
+                .unwrap();
+            let msg = Message::from_bytes(
+                &forwarder
+                    .forward(&raw, Some(gateway), Transport::Udp, None)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                msg.metadata.response_code,
+                ResponseCode::NoError,
+                "{qtype:?}"
+            );
+            assert!(msg.answers.is_empty(), "{qtype:?} must return empty answer");
+        }
+
+        let alias_raw = make_query("host.microsandbox.internal.", RecordType::A)
+            .to_bytes()
+            .unwrap();
+        let alias_msg = Message::from_bytes(
+            &forwarder
+                .forward(&alias_raw, Some(gateway), Transport::Udp, None)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let alias_ip = alias_msg.answers.iter().find_map(|r| match &r.data {
+            RData::A(a) => Some(Ipv4Addr::from(*a)),
+            _ => None,
+        });
+        assert_eq!(alias_ip, Some(Ipv4Addr::new(10, 0, 0, 1)));
     }
 }

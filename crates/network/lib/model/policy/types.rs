@@ -1225,13 +1225,20 @@ fn matches_egress_destination_with_source(
         Destination::Domain(domain) => match source {
             HostnameSource::Sni(name) => {
                 let name_matches = name == domain.as_str();
-                let cache_matches =
-                    || shared.any_resolved_hostname(addr, |hostname| hostname == domain.as_str());
+                let cache_matches = || {
+                    shared.any_resolved_hostname(addr, |hostname| hostname == domain.as_str())
+                        || shared
+                            .proxy_resolved_hostname(addr)
+                            .is_some_and(|hostname| hostname == domain.as_str())
+                };
                 (name_matches && (action.is_deny() || cache_matches())).into()
             }
-            HostnameSource::CacheOnly => shared
+            HostnameSource::CacheOnly => (shared
                 .any_resolved_hostname(addr, |hostname| hostname == domain.as_str())
-                .into(),
+                || shared
+                    .proxy_resolved_hostname(addr)
+                    .is_some_and(|hostname| hostname == domain.as_str()))
+            .into(),
             HostnameSource::Deferred => DestinationMatch::Defer,
         },
         Destination::DomainSuffix(suffix) => match source {
@@ -1240,13 +1247,18 @@ fn matches_egress_destination_with_source(
                 let cache_matches = || {
                     shared.any_resolved_hostname(addr, |hostname| {
                         matches_suffix(hostname, suffix.as_str())
-                    })
+                    }) || shared
+                        .proxy_resolved_hostname(addr)
+                        .is_some_and(|hostname| matches_suffix(&hostname, suffix.as_str()))
                 };
                 (name_matches && (action.is_deny() || cache_matches())).into()
             }
-            HostnameSource::CacheOnly => shared
+            HostnameSource::CacheOnly => (shared
                 .any_resolved_hostname(addr, |hostname| matches_suffix(hostname, suffix.as_str()))
-                .into(),
+                || shared
+                    .proxy_resolved_hostname(addr)
+                    .is_some_and(|hostname| matches_suffix(&hostname, suffix.as_str())))
+            .into(),
             HostnameSource::Deferred => DestinationMatch::Defer,
         },
     }

@@ -57,7 +57,7 @@ impl UpstreamTcpTarget {
         shared: &SharedState,
         outbound_proxy: Option<&ResolvedOutboundProxy>,
     ) -> io::Result<TcpStream> {
-        let result = self.open(outbound_proxy).await;
+        let result = self.open_with_shared(outbound_proxy, Some(shared)).await;
         let stream = match result {
             Ok(stream) => stream,
             Err(error) => {
@@ -74,10 +74,44 @@ impl UpstreamTcpTarget {
     }
 
     /// Dial directly or through `outbound_proxy`, leaving status updates to the caller.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) async fn open(
         self,
         outbound_proxy: Option<&ResolvedOutboundProxy>,
     ) -> io::Result<TcpStream> {
+        self.open_with_shared(outbound_proxy, None).await
+    }
+
+    /// Dial directly or through `outbound_proxy`, translating synthetic proxy-resolved IPs.
+    pub(crate) async fn open_with_shared(
+        self,
+        outbound_proxy: Option<&ResolvedOutboundProxy>,
+        shared: Option<&SharedState>,
+    ) -> io::Result<TcpStream> {
+        if let Some(shared) = shared
+            && let Some(resolution) = shared.resolve_proxy_target(self.primary)
+        {
+            return match resolution {
+                crate::engine::dns::proxy_resolved::ProxyTargetResolution::Hostname {
+                    host,
+                    port,
+                } => match outbound_proxy {
+                    Some(proxy) => proxy.connect_hostname(&host, port).await,
+                    None => Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "synthetic proxy-resolved destination requires an HTTP CONNECT proxy",
+                    )),
+                },
+                crate::engine::dns::proxy_resolved::ProxyTargetResolution::UnknownSynthetic(ip) => {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("unknown synthetic proxy-resolved IP {ip}; refusing direct dial"),
+                    ))
+                }
+            };
+        }
+
         match outbound_proxy {
             Some(proxy) => proxy.connect(self.primary).await,
             None => self.dial().await,
